@@ -203,9 +203,12 @@ class DtuSampleAnalysisResult(AnalysisResult, CombinatorialSampleInfo):
     """
     class inheriting from CombinatorialSampleInfo to allow for the storage of
     same properties as CombinatorialSample in the analysis result
-    The inherited additional_properties subsection allows storage of properties
-    not yet defined in CombinatorialSampleInfo, so they can be added to the schema
-    in the future.
+    However, DtuSampleAnalysisResult has an additional_properties subsection to
+    allow for the storage of additional properties that are not defined in
+    CombinatorialSampleInfo. This will incencive the user to write new properties
+    that are not defined in CombinatorialSampleInfo to the DtuSampleAnalysisResult
+    instead of just discarding them. This will allow for the future
+    expansion of CombinatorialSampleInfo
     """
 
     # AnalysisResult (via ActivityResult) only defines `name`; it has no
