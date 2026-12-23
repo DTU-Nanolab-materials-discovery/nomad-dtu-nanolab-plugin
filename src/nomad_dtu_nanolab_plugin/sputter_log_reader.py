@@ -378,7 +378,8 @@ IONS = {
     'carbide': 'C',
     'hydride': 'H',
 }
-# volumne fraction in the respective gas mixture (the complementary gas is Ar)
+# Volume fraction of the reactive gas in its premixed bottle (balance is Ar), so the
+# true reactive flow is GAS_FRACTION x the MFC flow. Pure Ar and N2 lines are 1.
 GAS_FRACTION = {
     'ar': 1,
     'n2': 1,
@@ -395,7 +396,7 @@ GAS_FRACTION = {
 # Set of reference values used in different parts of the script
 # Proportion of values needed to be above the threshold to consider the
 # plasma rf or dc
-TOLERANCE = 0.85
+TOLERANCE = 0.85  # allows a fraction of samples to fall outside the condition
 # Propotion of values needed to be above the threshold to consider the
 # plasma to be one particular type or the other
 POWER_TYPE_TOLERANCE = 0.1
@@ -420,11 +421,11 @@ CRACKER_ZONE_3_MIN_TEMP = 200  # degrees
 RT_TEMP_THRESHOLD = 30  # degrees
 # Time for the qcm to stabilize after the Xtal 2 shutter opens
 STAB_TIME = 30  # seconds
+# Threshold used when selecting the Capman or wide-range pressure gauge.
 CAPMAN_PRESSURE_THRESHOLD = 0
 # Threshold above which the flow of the mfc is considered on
 MFC_FLOW_THRESHOLD = 1  # sccm
-# Fr
-# action of the length of the deposition dataframe to consider for the
+# Fraction of the length of the deposition dataframe to consider for the
 # beginning and end of the deposition voltage averaging
 FRAQ_ROWS_AVG_VOLTAGE = 5  # %
 # Number of timesteps to consider for the continuity limit
@@ -441,6 +442,7 @@ MIN_TEMP_RAMP_DOWN_SIZE = 100
 # temperature control makes a domain
 MIN_TEMP_CTRL_SIZE = 20
 # Max pressure to read the base pressure
+# Only pressures below this threshold are reported as base pressure.
 MAX_BASE_PRESSURE = 1e-6  # Torr
 # variation in percent to consider that the cracker temperature is the same
 # as the cracker temperature during deposition to read the cracker induced
@@ -595,6 +597,91 @@ PLOTLY_CONFIG = {
 }
 
 ##------EVENT CLASS DEFINITION------
+
+
+def _set_average_time_series(target, data, time_series, columns):
+    for name, column in columns:
+        target[f'avg_{name}'] = data[column].mean()
+        target[name] = {}
+        target[name]['value'] = data[column].tolist()
+        target[name]['time'] = time_series
+
+
+CRACKER_VALVE_COLUMNS = (
+    'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback',
+    'Sulfur Cracker Control Setpoint Feedback',
+)
+
+
+def _has_cracker_feedback(data):
+    # Older logs have no valve pulse width / frequency feedback columns
+    return all(column in data.columns for column in CRACKER_VALVE_COLUMNS)
+
+
+def _avg_gas_flows(target, data):
+    # Treat mean flows at or below the threshold as off.
+    for gas in ['ar', 'n2', 'o2', 'ph3', 'nh3', 'h2s']:
+        mean_flow = data[f'PC MFC {GAS_NUMBER[gas]} Flow'].mean()
+        target[f'avg_{gas}_flow'] = mean_flow if mean_flow > MFC_FLOW_THRESHOLD else 0
+
+
+def _cracker_enabled(data, all_enabled):
+    valve_open = data['Sulfur Cracker Control Enabled'] == 1
+    valve_open = valve_open.all() if all_enabled else valve_open.mean() >= TOLERANCE
+    return (
+        valve_open
+        and (
+            data['Sulfur Cracker Zone 1 Current Temperature'] > CRACKER_ZONE_1_MIN_TEMP
+        ).all()
+        and (
+            data['Sulfur Cracker Zone 2 Current Temperature'] > CRACKER_ZONE_2_MIN_TEMP
+        ).all()
+        and (
+            data['Sulfur Cracker Zone 3 Current Temperature'] > CRACKER_ZONE_3_MIN_TEMP
+        ).all()
+    )
+
+
+def _cracker_params(data, all_enabled, columns=None):
+    """Report a hot cracker with its valve open for the required fraction of rows."""
+    params = {'enabled': False}
+    if columns is None:
+        columns = data.columns
+    if 'Sulfur Cracker Zone 1 Current Temperature' not in columns:
+        return params
+    if _cracker_enabled(data, all_enabled):
+        params['enabled'] = True
+        params['zone1_temp'] = data['Sulfur Cracker Zone 1 Current Temperature'].mean()
+        params['zone1_temp_sp'] = data[
+            'Sulfur Cracker Zone 1 Temperature Setpoint'
+        ].mean()
+        params['zone2_temp'] = data['Sulfur Cracker Zone 2 Current Temperature'].mean()
+        params['zone3_temp'] = data['Sulfur Cracker Zone 3 Current Temperature'].mean()
+        if _has_cracker_feedback(data):
+            params['pulse_width'] = data[CRACKER_VALVE_COLUMNS[0]].mean()
+            params['pulse_freq'] = data[CRACKER_VALVE_COLUMNS[1]].mean()
+    return params
+
+
+def _cracker_matches_deposition(data, deposition):
+    """Rows where the cracker runs as during deposition (within WITHIN_RANGE_PARAM %).
+
+    Returns the zone-temperature condition and the valve condition. The valve
+    condition is all True when the feedback columns are absent.
+    """
+    temp_cond = pd.Series(True, index=data.index)
+    for zone in (1, 2, 3):
+        column = f'Sulfur Cracker Zone {zone} Current Temperature'
+        temp_cond &= within_range(
+            data[column], deposition.data[column].mean(), WITHIN_RANGE_PARAM
+        )
+    valve_cond = pd.Series(True, index=data.index)
+    if _has_cracker_feedback(data):
+        for column in CRACKER_VALVE_COLUMNS:
+            valve_cond &= within_range(
+                data[column], deposition.data[column].mean(), WITHIN_RANGE_PARAM
+            )
+    return temp_cond, valve_cond
 
 
 class Lf_Event:
@@ -981,61 +1068,17 @@ class Lf_Event:
             .tolist()
         )
 
-        # the platen power supply is the seven
-        params[self.step_id]['environment']['platen_bias']['power_supply'][
-            'avg_power_sp'
-        ] = self.data['Power Supply 7 Output Setpoint'].mean()
-        params[self.step_id]['environment']['platen_bias']['power_supply'][
-            'power_sp'
-        ] = {}
-        params[self.step_id]['environment']['platen_bias']['power_supply']['power_sp'][
-            'value'
-        ] = self.data['Power Supply 7 Output Setpoint'].tolist()
-        params[self.step_id]['environment']['platen_bias']['power_supply']['power_sp'][
-            'time'
-        ] = time_series
-
-        # Extract the source dc bias setpoint
-        params[self.step_id]['environment']['platen_bias']['power_supply'][
-            'avg_dc_bias'
-        ] = self.data['Power Supply 7 DC Bias'].mean()
-        params[self.step_id]['environment']['platen_bias']['power_supply'][
-            'dc_bias'
-        ] = {}
-        params[self.step_id]['environment']['platen_bias']['power_supply']['dc_bias'][
-            'value'
-        ] = self.data['Power Supply 7 DC Bias'].tolist()
-        params[self.step_id]['environment']['platen_bias']['power_supply']['dc_bias'][
-            'time'
-        ] = time_series
-
-        # Extract the fwd power
-        params[self.step_id]['environment']['platen_bias']['power_supply'][
-            'avg_fwd_power'
-        ] = self.data['Power Supply 7 Fwd Power'].mean()
-        params[self.step_id]['environment']['platen_bias']['power_supply'][
-            'fwd_power'
-        ] = {}
-        params[self.step_id]['environment']['platen_bias']['power_supply']['fwd_power'][
-            'value'
-        ] = self.data['Power Supply 7 Fwd Power'].tolist()
-        params[self.step_id]['environment']['platen_bias']['power_supply']['fwd_power'][
-            'time'
-        ] = time_series
-
-        # Extract the rfl power
-        params[self.step_id]['environment']['platen_bias']['power_supply'][
-            'avg_rfl_power'
-        ] = self.data['Power Supply 7 Rfl Power'].mean()
-        params[self.step_id]['environment']['platen_bias']['power_supply'][
-            'rfl_power'
-        ] = {}
-        params[self.step_id]['environment']['platen_bias']['power_supply']['rfl_power'][
-            'value'
-        ] = self.data['Power Supply 7 Rfl Power'].tolist()
-        params[self.step_id]['environment']['platen_bias']['power_supply']['rfl_power'][
-            'time'
-        ] = time_series
+        _set_average_time_series(
+            params[self.step_id]['environment']['platen_bias']['power_supply'],
+            self.data,
+            time_series,
+            [
+                ('power_sp', 'Power Supply 7 Output Setpoint'),
+                ('dc_bias', 'Power Supply 7 DC Bias'),
+                ('fwd_power', 'Power Supply 7 Fwd Power'),
+                ('rfl_power', 'Power Supply 7 Rfl Power'),
+            ],
+        )
 
         return params
 
@@ -1047,18 +1090,14 @@ class Lf_Event:
             params[self.step_id]['environment']['heater']['temp_2'] = {}
             params[self.step_id]['environment']['heater']['temp_sp'] = {}
 
-        # extract the substrate heater avg temperature 1 and 2 and the setpoint
-        params[self.step_id]['environment']['heater']['avg_temp_1'] = self.data[
-            'Substrate Heater Temperature'
-        ].mean()
-
-        params[self.step_id]['environment']['heater']['avg_temp_2'] = self.data[
-            'Substrate Heater Temperature 2'
-        ].mean()
-
-        params[self.step_id]['environment']['heater']['avg_temp_sp'] = self.data[
-            'Substrate Heater Temperature Setpoint'
-        ].mean()
+        heater = params[self.step_id]['environment']['heater']
+        columns = [
+            ('temp_1', 'Substrate Heater Temperature'),
+            ('temp_2', 'Substrate Heater Temperature 2'),
+            ('temp_sp', 'Substrate Heater Temperature Setpoint'),
+        ]
+        for name, column in columns:
+            heater[f'avg_{name}'] = self.data[column].mean()
 
         # get the time series in seconds from the start of the step
         time_series = (
@@ -1067,26 +1106,9 @@ class Lf_Event:
             .tolist()
         )
 
-        # Extract the substrate heater temperature 1
-
-        params[self.step_id]['environment']['heater']['temp_1']['value'] = self.data[
-            'Substrate Heater Temperature'
-        ].tolist()
-        params[self.step_id]['environment']['heater']['temp_1']['time'] = time_series
-
-        # Extract the substrate heater temperature 2
-
-        params[self.step_id]['environment']['heater']['temp_2']['value'] = self.data[
-            'Substrate Heater Temperature 2'
-        ].tolist()
-        params[self.step_id]['environment']['heater']['temp_2']['time'] = time_series
-
-        # Extract the substrate heater temperature setpoint
-
-        params[self.step_id]['environment']['heater']['temp_sp']['value'] = self.data[
-            'Substrate Heater Temperature Setpoint'
-        ].tolist()
-        params[self.step_id]['environment']['heater']['temp_sp']['time'] = time_series
+        for name, column in columns:
+            heater[name]['value'] = self.data[column].tolist()
+            heater[name]['time'] = time_series
 
         return params
 
@@ -1151,61 +1173,27 @@ class Lf_Event:
             .tolist()
         )
 
-        for zone_number in ['1', '2', '3']:
-            # Extract the cracker zone temperature
-            params[self.step_id]['sources']['s_cracker'][
-                f'avg_zone{zone_number}_temp'
-            ] = self.data[
-                f'Sulfur Cracker Zone {zone_number} Current Temperature'
-            ].mean()
-            params[self.step_id]['sources']['s_cracker'][f'zone{zone_number}_temp'][
-                'value'
-            ] = self.data[
-                f'Sulfur Cracker Zone {zone_number} Current Temperature'
-            ].tolist()
-            params[self.step_id]['sources']['s_cracker'][f'zone{zone_number}_temp'][
-                'time'
-            ] = time_series
-
-        # Extract the cracker valve on time if possible
-        cond_column_feedback = (
-            'Sulfur Cracker Control Setpoint Feedback' in self.data.columns
-        ) & (
-            'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-            in self.data.columns
-        )
-        if cond_column_feedback:
-            params[self.step_id]['sources']['s_cracker']['avg_valve_on_time'] = (
-                self.data[
-                    'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                ].mean()
+        cracker = params[self.step_id]['sources']['s_cracker']
+        columns = [
+            (
+                f'zone{number}_temp',
+                f'Sulfur Cracker Zone {number} Current Temperature',
             )
-            params[self.step_id]['sources']['s_cracker']['valve_on_time']['value'] = (
-                self.data[
-                    'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                ].tolist()
-            )
-            params[self.step_id]['sources']['s_cracker']['valve_on_time']['time'] = (
-                time_series
-            )
-
-        # Extract the cracker valve frequency
-        cond_column_feedback = (
-            'Sulfur Cracker Control Setpoint Feedback' in self.data.columns
-        ) & (
-            'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-            in self.data.columns
-        )
-        if cond_column_feedback:
-            params[self.step_id]['sources']['s_cracker']['avg_valve_frequency'] = (
-                self.data['Sulfur Cracker Control Setpoint Feedback'].mean()
-            )
-            params[self.step_id]['sources']['s_cracker']['valve_frequency']['value'] = (
-                self.data['Sulfur Cracker Control Setpoint Feedback'].tolist()
-            )
-            params[self.step_id]['sources']['s_cracker']['valve_frequency']['time'] = (
-                time_series
-            )
+            for number in ['1', '2', '3']
+        ]
+        feedback_columns = [
+            (
+                'valve_on_time',
+                'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback',
+            ),
+            ('valve_frequency', 'Sulfur Cracker Control Setpoint Feedback'),
+        ]
+        if all(column in self.data.columns for _, column in feedback_columns):
+            columns.extend(feedback_columns)
+        for name, column in columns:
+            cracker[f'avg_{name}'] = self.data[column].mean()
+            cracker[name]['value'] = self.data[column].tolist()
+            cracker[name]['time'] = time_series
 
         # extract if the cracker valve is pulsing (enabled) as a boolean series
         params[self.step_id]['sources']['s_cracker']['valve_pulsing']['value'] = [
@@ -1267,29 +1255,15 @@ class Lf_Event:
             .tolist()
         )
 
-        # Extract the source power setpoint
-        params[self.step_id]['sources'][source_name]['power_supply']['avg_power_sp'] = (
-            self.data[f'Source {source_number} Output Setpoint'].mean()
-        )
-        params[self.step_id]['sources'][source_name]['power_supply']['power_sp'] = {}
-        params[self.step_id]['sources'][source_name]['power_supply']['power_sp'][
-            'value'
-        ] = self.data[f'Source {source_number} Output Setpoint'].tolist()
-        params[self.step_id]['sources'][source_name]['power_supply']['power_sp'][
-            'time'
-        ] = time_series
-
+        columns = [('power_sp', f'Source {source_number} Output Setpoint')]
         if f'Source {source_number} Current' in self.data.columns:
-            params[self.step_id]['sources'][source_name]['power_supply'][
-                'avg_current'
-            ] = self.data[f'Source {source_number} Current'].mean()
-            params[self.step_id]['sources'][source_name]['power_supply']['current'] = {}
-            params[self.step_id]['sources'][source_name]['power_supply']['current'][
-                'value'
-            ] = self.data[f'Source {source_number} Current'].tolist()
-            params[self.step_id]['sources'][source_name]['power_supply']['current'][
-                'time'
-            ] = time_series
+            columns.append(('current', f'Source {source_number} Current'))
+        _set_average_time_series(
+            params[self.step_id]['sources'][source_name]['power_supply'],
+            self.data,
+            time_series,
+            columns,
+        )
 
         # the quantities common to dc and plused
         # dc power supplies (avg and as time series)
@@ -1308,98 +1282,39 @@ class Lf_Event:
     def get_rf_power_supply_params(
         self, source_name, source_number, time_series, params
     ):
-        # Extract the source dc bias setpoint
-        params[self.step_id]['sources'][source_name]['power_supply']['avg_dc_bias'] = (
-            self.data[f'Source {source_number} DC Bias'].mean()
+        _set_average_time_series(
+            params[self.step_id]['sources'][source_name]['power_supply'],
+            self.data,
+            time_series,
+            [
+                ('dc_bias', f'Source {source_number} DC Bias'),
+                ('fwd_power', f'Source {source_number} Fwd Power'),
+                ('rfl_power', f'Source {source_number} Rfl Power'),
+            ],
         )
-        params[self.step_id]['sources'][source_name]['power_supply']['dc_bias'] = {}
-        params[self.step_id]['sources'][source_name]['power_supply']['dc_bias'][
-            'value'
-        ] = self.data[f'Source {source_number} DC Bias'].tolist()
-        params[self.step_id]['sources'][source_name]['power_supply']['dc_bias'][
-            'time'
-        ] = time_series
-
-        # Extract the fwd power
-        params[self.step_id]['sources'][source_name]['power_supply'][
-            'avg_fwd_power'
-        ] = self.data[f'Source {source_number} Fwd Power'].mean()
-        params[self.step_id]['sources'][source_name]['power_supply']['fwd_power'] = {}
-        params[self.step_id]['sources'][source_name]['power_supply']['fwd_power'][
-            'value'
-        ] = self.data[f'Source {source_number} Fwd Power'].tolist()
-        params[self.step_id]['sources'][source_name]['power_supply']['fwd_power'][
-            'time'
-        ] = time_series
-
-        # Extract the rfl power
-        params[self.step_id]['sources'][source_name]['power_supply'][
-            'avg_rfl_power'
-        ] = self.data[f'Source {source_number} Rfl Power'].mean()
-        params[self.step_id]['sources'][source_name]['power_supply']['rfl_power'] = {}
-        params[self.step_id]['sources'][source_name]['power_supply']['rfl_power'][
-            'value'
-        ] = self.data[f'Source {source_number} Rfl Power'].tolist()
-        params[self.step_id]['sources'][source_name]['power_supply']['rfl_power'][
-            'time'
-        ] = time_series
-
         return params
 
     def get_dc_power_supply_params(
         self, source_name, source_number, power_type, time_series, params
     ):
-        params[self.step_id]['sources'][source_name]['power_supply']['avg_voltage'] = (
-            self.data[f'Source {source_number} Voltage'].mean()
-        )
-        params[self.step_id]['sources'][source_name]['power_supply']['voltage'] = {}
-        params[self.step_id]['sources'][source_name]['power_supply']['voltage'][
-            'value'
-        ] = self.data[f'Source {source_number} Voltage'].tolist()
-        params[self.step_id]['sources'][source_name]['power_supply']['voltage'][
-            'time'
-        ] = time_series
-
-        params[self.step_id]['sources'][source_name]['power_supply']['avg_current'] = (
-            self.data[f'Source {source_number} Current'].mean()
-        )
-        params[self.step_id]['sources'][source_name]['power_supply']['current'] = {}
-        params[self.step_id]['sources'][source_name]['power_supply']['current'][
-            'value'
-        ] = self.data[f'Source {source_number} Current'].tolist()
-        params[self.step_id]['sources'][source_name]['power_supply']['current'][
-            'time'
-        ] = time_series
-
-        # Extract the pulse frequency and dead time if applicable
-        # (avg and as time series)
+        columns = [
+            ('voltage', f'Source {source_number} Voltage'),
+            ('current', f'Source {source_number} Current'),
+        ]
         if power_type == 'pulsed_DC':
-            params[self.step_id]['sources'][source_name]['power_supply'][
-                'avg_pulse_frequency'
-            ] = self.data[f'Source {source_number} Pulse Frequency'].mean()
-            params[self.step_id]['sources'][source_name]['power_supply'][
-                'pulse_frequency'
-            ] = {}
-            params[self.step_id]['sources'][source_name]['power_supply'][
-                'pulse_frequency'
-            ]['value'] = self.data[f'Source {source_number} Pulse Frequency'].tolist()
-            params[self.step_id]['sources'][source_name]['power_supply'][
-                'pulse_frequency'
-            ]['time'] = time_series
+            columns.extend(
+                [
+                    ('pulse_frequency', f'Source {source_number} Pulse Frequency'),
+                    ('dead_time', f'Source {source_number} Reverse Time'),
+                ]
+            )
 
-            params[self.step_id]['sources'][source_name]['power_supply'][
-                'avg_dead_time'
-            ] = self.data[f'Source {source_number} Reverse Time'].mean()
-            params[self.step_id]['sources'][source_name]['power_supply'][
-                'dead_time'
-            ] = {}
-            params[self.step_id]['sources'][source_name]['power_supply']['dead_time'][
-                'value'
-            ] = self.data[f'Source {source_number} Reverse Time'].tolist()
-            params[self.step_id]['sources'][source_name]['power_supply']['dead_time'][
-                'time'
-            ] = time_series
-
+        _set_average_time_series(
+            params[self.step_id]['sources'][source_name]['power_supply'],
+            self.data,
+            time_series,
+            columns,
+        )
         return params
 
     def get_power_type(self, source_number):
@@ -1535,61 +1450,12 @@ class Deposition_Event(Lf_Event):
             params[self.category] = {}
         if 's_cracker' not in params[self.category]:
             params[self.category]['s_cracker'] = {}
-
-        if 'Sulfur Cracker Zone 1 Current Temperature' not in self.data.columns:
-            params[self.category]['s_cracker']['enabled'] = False
-            return params
-
-        if not self.is_cracker_enabled():
-            params[self.category]['s_cracker']['enabled'] = False
-            return params
-
-        params[self.category]['s_cracker']['enabled'] = True
-        params[self.category]['s_cracker']['zone1_temp'] = self.data[
-            'Sulfur Cracker Zone 1 Current Temperature'
-        ].mean()
-        params[self.category]['s_cracker']['zone1_temp_sp'] = self.data[
-            'Sulfur Cracker Zone 1 Temperature Setpoint'
-        ].mean()
-        params[self.category]['s_cracker']['zone2_temp'] = self.data[
-            'Sulfur Cracker Zone 2 Current Temperature'
-        ].mean()
-        params[self.category]['s_cracker']['zone3_temp'] = self.data[
-            'Sulfur Cracker Zone 3 Current Temperature'
-        ].mean()
-
-        cond_column_feedback = (
-            'Sulfur Cracker Control Setpoint Feedback' in self.data.columns
-        ) & (
-            'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-            in self.data.columns
-        )
-        if cond_column_feedback:
-            params[self.category]['s_cracker']['pulse_width'] = self.data[
-                'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-            ].mean()
-            params[self.category]['s_cracker']['pulse_freq'] = self.data[
-                'Sulfur Cracker Control Setpoint Feedback'
-            ].mean()
+        params[self.category]['s_cracker'].update(_cracker_params(self.data, False))
 
         return params
 
     def is_cracker_enabled(self):
-        return (
-            (self.data['Sulfur Cracker Control Enabled'] == 1).mean() >= TOLERANCE
-            and (
-                self.data['Sulfur Cracker Zone 1 Current Temperature']
-                > CRACKER_ZONE_1_MIN_TEMP
-            ).all()
-            and (
-                self.data['Sulfur Cracker Zone 2 Current Temperature']
-                > CRACKER_ZONE_2_MIN_TEMP
-            ).all()
-            and (
-                self.data['Sulfur Cracker Zone 3 Current Temperature']
-                > CRACKER_ZONE_3_MIN_TEMP
-            ).all()
-        )
+        return _cracker_enabled(self.data, all_enabled=False)
 
     # method to extract important pressure parameters
     def get_pressure_params(self, raw_data, params=None):
@@ -1689,12 +1555,7 @@ class Deposition_Event(Lf_Event):
             'PC Capman Pressure'
         ].mean()
 
-        for gas in ['ar', 'n2', 'o2', 'ph3', 'nh3', 'h2s']:
-            mean_flow = self.data[f'PC MFC {GAS_NUMBER[gas]} Flow'].mean()
-            if mean_flow > MFC_FLOW_THRESHOLD:
-                params[self.category][f'avg_{gas}_flow'] = mean_flow
-            else:
-                params[self.category][f'avg_{gas}_flow'] = 0
+        _avg_gas_flows(params[self.category], self.data)
 
         # calculate the partial pressure of the gases
         for gas in ['ar', 'n2', 'o2', 'ph3', 'nh3', 'h2s']:
@@ -1777,32 +1638,23 @@ class Deposition_Event(Lf_Event):
         if dc_current_col in self.data and (
             (self.data[dc_current_col] > CURRENT_THRESHOLD).mean() >= TOLERANCE
         ):
-            params[self.category][f'{SOURCE_NAME[str(source_number)]}']['DC'] = True
-            params[self.category][f'{SOURCE_NAME[str(source_number)]}']['RF'] = False
+            source = params[self.category][SOURCE_NAME[str(source_number)]]
+            source['DC'] = True
+            source['RF'] = False
             if pulse_enable_col in self.data and (
                 (self.data[pulse_enable_col] == 1).mean() >= TOLERANCE
             ):
-                params[self.category][f'{SOURCE_NAME[str(source_number)]}'][
-                    'pulsed'
-                ] = True
-
-                params[self.category][f'{SOURCE_NAME[str(source_number)]}'][
-                    'plasma_type'
-                ] = 'pulsed_DC'
-
-                params[self.category][f'{SOURCE_NAME[str(source_number)]}'][
-                    'pulse_frequency'
-                ] = self.data[f'Source {source_number} Pulse Frequency'].mean()
-                params[self.category][f'{SOURCE_NAME[str(source_number)]}'][
-                    'dead_time'
-                ] = self.data[f'Source {source_number} Reverse Time'].mean()
+                source['pulsed'] = True
+                source['plasma_type'] = 'pulsed_DC'
+                source['pulse_frequency'] = self.data[
+                    f'Source {source_number} Pulse Frequency'
+                ].mean()
+                source['dead_time'] = self.data[
+                    f'Source {source_number} Reverse Time'
+                ].mean()
             else:
-                params[self.category][f'{SOURCE_NAME[str(source_number)]}'][
-                    'pulsed'
-                ] = False
-                params[self.category][f'{SOURCE_NAME[str(source_number)]}'][
-                    'plasma_type'
-                ] = 'DC'
+                source['pulsed'] = False
+                source['plasma_type'] = 'DC'
         elif rf_bias_col in self.data and (
             (self.data[rf_bias_col] > BIAS_THRESHOLD).mean() >= TOLERANCE
             or (
@@ -1811,14 +1663,11 @@ class Deposition_Event(Lf_Event):
             ).mean()
             >= TOLERANCE
         ):
-            params[self.category][f'{SOURCE_NAME[str(source_number)]}']['RF'] = True
-            params[self.category][f'{SOURCE_NAME[str(source_number)]}'][
-                'plasma_type'
-            ] = 'RF'
-            params[self.category][f'{SOURCE_NAME[str(source_number)]}']['DC'] = False
-            params[self.category][f'{SOURCE_NAME[str(source_number)]}']['pulsed'] = (
-                False
-            )
+            source = params[self.category][SOURCE_NAME[str(source_number)]]
+            source['RF'] = True
+            source['plasma_type'] = 'RF'
+            source['DC'] = False
+            source['pulsed'] = False
         else:
             print('Error: Plasma type not recognized')
         return params
@@ -2049,7 +1898,7 @@ class Source_Ramp_Up_Event(Lf_Event):
                     'PC Capman Pressure'
                 ].iloc[0]
             else:
-                params[self.category][target_name]['source_ignition'] = False
+                params[self.category][target_name]['ignition'] = False
 
         return params
 
@@ -2098,65 +1947,13 @@ class Sub_Ramp_Up_Event(Lf_Event):
                 'PC Capman Pressure'
             ].mean()
             # Extract the gas flows during the substrate ramp up
+            _avg_gas_flows(params[self.category], self.data)
 
-            for gas in ['ar', 'n2', 'o2', 'ph3', 'nh3', 'h2s']:
-                mean_flow = self.data[f'PC MFC {GAS_NUMBER[gas]} Flow'].mean()
-                if mean_flow > MFC_FLOW_THRESHOLD:
-                    params[self.category][f'avg_{gas}_flow'] = mean_flow
-                else:
-                    params[self.category][f'avg_{gas}_flow'] = 0
-
-            # Extract if the cracker has been used during ramp up
-            # The column 'Sulfur Cracker Control Enabled' correspond to the
-            # act of opening the cracker pulse valve (1 open, 0 closed)
-            if 'Sulfur Cracker Zone 1 Current Temperature' in raw_data.columns:
-                if (
-                    (self.data['Sulfur Cracker Control Enabled'] == 1).mean()
-                    >= TOLERANCE
-                    and (
-                        self.data['Sulfur Cracker Zone 1 Current Temperature']
-                        > CRACKER_ZONE_1_MIN_TEMP
-                    ).all()
-                    and (
-                        self.data['Sulfur Cracker Zone 2 Current Temperature']
-                        > CRACKER_ZONE_2_MIN_TEMP
-                    ).all()
-                    and (
-                        self.data['Sulfur Cracker Zone 3 Current Temperature']
-                        > CRACKER_ZONE_3_MIN_TEMP
-                    ).all()
-                ):
-                    params[self.category]['s_cracker']['enabled'] = True
-                    # If the cracker has been used, extract the cracker parameters
-                    params[self.category]['s_cracker']['zone1_temp'] = self.data[
-                        'Sulfur Cracker Zone 1 Current Temperature'
-                    ].mean()
-                    params[self.category]['s_cracker']['zone1_temp_sp'] = self.data[
-                        'Sulfur Cracker Zone 1 Temperature Setpoint'
-                    ].mean()
-                    params[self.category]['s_cracker']['zone2_temp'] = self.data[
-                        'Sulfur Cracker Zone 2 Current Temperature'
-                    ].mean()
-                    params[self.category]['s_cracker']['zone3_temp'] = self.data[
-                        'Sulfur Cracker Zone 3 Current Temperature'
-                    ].mean()
-                    cond_column_feedback = (
-                        'Sulfur Cracker Control Setpoint Feedback' in self.data.columns
-                    ) & (
-                        'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                        in self.data.columns
-                    )
-                    if cond_column_feedback:
-                        params[self.category]['s_cracker']['pulse_width'] = self.data[
-                            'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                        ].mean()
-                        params[self.category]['s_cracker']['pulse_freq'] = self.data[
-                            'Sulfur Cracker Control Setpoint Feedback'
-                        ].mean()
-                else:
-                    params[self.category]['s_cracker']['enabled'] = False
-            else:
-                params[self.category]['s_cracker']['enabled'] = False
+            # The cracker counts as used if its pulse valve (column 'Sulfur Cracker
+            # Control Enabled', 1 open, 0 closed) was open for most of the ramp
+            params[self.category]['s_cracker'].update(
+                _cracker_params(self.data, all_enabled=False, columns=raw_data.columns)
+            )
         return params
 
 
@@ -2175,7 +1972,7 @@ class Sub_Ramp_Down_Event(Lf_Event):
         if self.category not in params:
             params[self.category] = {}
 
-        if not params['depostion']['rt']:
+        if not params['deposition']['rt']:
             # Extract the slope from when the temp in controled,
             # assuming linear ramp up
             # In data_ramp_down_temp only decreasing setpoint temperature are
@@ -2257,12 +2054,7 @@ class Sub_Ramp_Down_High_Temp_Event(Lf_Event):
         params[self.category]['temp_slope'] = temp_slope
 
         # Extract the gases used during the high substrate ramp down
-        for gas in ['ar', 'n2', 'o2', 'ph3', 'nh3', 'h2s']:
-            mean_flow = self.data[f'PC MFC {GAS_NUMBER[gas]} Flow'].mean()
-            if mean_flow > MFC_FLOW_THRESHOLD:
-                params[self.category][f'avg_{gas}_flow'] = mean_flow
-            else:
-                params[self.category][f'avg_{gas}_flow'] = 0
+        _avg_gas_flows(params[self.category], self.data)
 
         params[self.category]['anion_input_cutoff_temp'] = self.data[
             'Substrate Heater Temperature Setpoint'
@@ -2272,106 +2064,11 @@ class Sub_Ramp_Down_High_Temp_Event(Lf_Event):
         ]
 
         # Extract if the cracker has been used during ramp down
-        params[self.category]['s_cracker'] = self._get_cracker_params()
-
-        # if 'Sulfur Cracker Zone 1 Current Temperature' in self.data.columns:
-        #     if (
-        #         (self.data['Sulfur Cracker Control Enabled'] == 1).all()
-        #         and (
-        #             self.data['Sulfur Cracker Zone 1 Current Temperature']
-        #             > CRACKER_ZONE_1_MIN_TEMP
-        #         ).all()
-        #         and (
-        #             self.data['Sulfur Cracker Zone 2 Current Temperature']
-        #             > CRACKER_ZONE_2_MIN_TEMP
-        #         ).all()
-        #         and (
-        #             self.data['Sulfur Cracker Zone 3 Current Temperature']
-        #             > CRACKER_ZONE_3_MIN_TEMP
-        #         ).all()
-        #     ):
-        #         params[self.category]['s_cracker']['enabled'] = True
-        #         # if the crack has been used, extract the cracker parameters
-        #         params[self.category]['s_cracker']['zone1_temp'] = self.data[
-        #             'Sulfur Cracker Zone 1 Current Temperature'
-        #         ].mean()
-        #         params[self.category]['s_cracker']['zone2_temp'] = self.data[
-        #             'Sulfur Cracker Zone 2 Current Temperature'
-        #         ].mean()
-        #         params[self.category]['s_cracker']['zone3_temp'] = self.data[
-        #             'Sulfur Cracker Zone 3 Current Temperature'
-        #         ].mean()
-        #         cond_column_feedback = (
-        #             'Sulfur Cracker Control Setpoint Feedback' in self.data.columns
-        #         ) & (
-        #             'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-        #             in self.data.columns
-        #         )
-        #         if cond_column_feedback:
-        #             params[self.category]['s_cracker']['pulse_width'] = self.data[
-        #                 'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-        #             ].mean()
-        #             params[self.category]['s_cracker']['pulse_freq'] = self.data[
-        #                 'Sulfur Cracker Control Setpoint Feedback'
-        #             ].mean()
-        #     else:
-        #         params[self.category]['s_cracker']['enabled'] = False
-        # else:
-        #     params[self.category]['s_cracker']['enabled'] = False
-        # Extract the anion input cutoff temperature as the last temperature of
-        # the high temperature ramp down
-
-        return params
-
-    def _get_cracker_params(self):
-        cracker_params = {'enabled': False}
-
-        if 'Sulfur Cracker Zone 1 Current Temperature' not in self.data.columns:
-            return cracker_params
-
-        enabled = (
-            (self.data['Sulfur Cracker Control Enabled'] == 1).all()
-            and (
-                self.data['Sulfur Cracker Zone 1 Current Temperature']
-                > CRACKER_ZONE_1_MIN_TEMP
-            ).all()
-            and (
-                self.data['Sulfur Cracker Zone 2 Current Temperature']
-                > CRACKER_ZONE_2_MIN_TEMP
-            ).all()
-            and (
-                self.data['Sulfur Cracker Zone 3 Current Temperature']
-                > CRACKER_ZONE_3_MIN_TEMP
-            ).all()
+        params[self.category]['s_cracker'] = _cracker_params(
+            self.data, all_enabled=True
         )
 
-        if enabled:
-            cracker_params['enabled'] = True
-            cracker_params['zone1_temp'] = self.data[
-                'Sulfur Cracker Zone 1 Current Temperature'
-            ].mean()
-            cracker_params['zone1_temp_sp'] = self.data[
-                'Sulfur Cracker Zone 1 Temperature Setpoint'
-            ].mean()
-            cracker_params['zone2_temp'] = self.data[
-                'Sulfur Cracker Zone 2 Current Temperature'
-            ].mean()
-            cracker_params['zone3_temp'] = self.data[
-                'Sulfur Cracker Zone 3 Current Temperature'
-            ].mean()
-
-            if ('Sulfur Cracker Control Setpoint Feedback' in self.data.columns) and (
-                'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                in self.data.columns
-            ):
-                cracker_params['pulse_width'] = self.data[
-                    'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                ].mean()
-                cracker_params['pulse_freq'] = self.data[
-                    'Sulfur Cracker Control Setpoint Feedback'
-                ].mean()
-
-        return cracker_params
+        return params
 
 
 class Sub_Ramp_Down_Low_Temp_Event(Lf_Event):
@@ -3073,50 +2770,24 @@ def filter_data_temp_ctrl(data):
 # the setpoint and flow of the MFCs being above a threshold defined
 # by MFC_FLOW_THRESHOLD
 def filter_gas(data):
-    ph3 = Lf_Event('PH3 On', category='ph3_on')
-    nh3 = Lf_Event('NH3 On', category='nh3_on')
-    h2s = Lf_Event('H2S On', category='h2s_on')
-    ar = Lf_Event('Ar On', category='ar_on')
-    n2 = Lf_Event('N2 On', category='n2_on')
-    o2 = Lf_Event('O2 On', category='o2_on')
-
-    ph3_cond = (data['PC MFC 4 Setpoint'] > MFC_FLOW_THRESHOLD) & (
-        data['PC MFC 4 Flow'] > MFC_FLOW_THRESHOLD
-    )
-    ph3.set_condition(ph3_cond)
-    ph3.filter_data(data)
-
-    nh3_cond = (data['PC MFC 5 Setpoint'] > MFC_FLOW_THRESHOLD) & (
-        data['PC MFC 5 Flow'] > MFC_FLOW_THRESHOLD
-    )
-    nh3.set_condition(nh3_cond)
-    nh3.filter_data(data)
-
-    h2s_cond = (data['PC MFC 6 Setpoint'] > MFC_FLOW_THRESHOLD) & (
-        data['PC MFC 6 Flow'] > MFC_FLOW_THRESHOLD
-    )
-    h2s.set_condition(h2s_cond)
-    h2s.filter_data(data)
-
-    ar_cond = (data['PC MFC 1 Setpoint'] > MFC_FLOW_THRESHOLD) & (
-        data['PC MFC 1 Flow'] > MFC_FLOW_THRESHOLD
-    )
-    ar.set_condition(ar_cond)
-    ar.filter_data(data)
-
-    n2_cond = (data['PC MFC 2 Setpoint'] > MFC_FLOW_THRESHOLD) & (
-        data['PC MFC 2 Flow'] > MFC_FLOW_THRESHOLD
-    )
-    n2.set_condition(n2_cond)
-    n2.filter_data(data)
-
-    o2_cond = (data['PC MFC 3 Setpoint'] > MFC_FLOW_THRESHOLD) & (
-        data['PC MFC 3 Flow'] > MFC_FLOW_THRESHOLD
-    )
-    o2.set_condition(o2_cond)
-    o2.filter_data(data)
-
-    return ph3, nh3, h2s, ar, n2, o2
+    events = []
+    for gas, name in [
+        ('ph3', 'PH3'),
+        ('nh3', 'NH3'),
+        ('h2s', 'H2S'),
+        ('ar', 'Ar'),
+        ('n2', 'N2'),
+        ('o2', 'O2'),
+    ]:
+        event = Lf_Event(f'{name} On', category=f'{gas}_on')
+        number = GAS_NUMBER[gas]
+        event.set_condition(
+            (data[f'PC MFC {number} Setpoint'] > MFC_FLOW_THRESHOLD)
+            & (data[f'PC MFC {number} Flow'] > MFC_FLOW_THRESHOLD)
+        )
+        event.filter_data(data)
+        events.append(event)
+    return tuple(events)
 
 
 # We can also define composite conditions for different events by
@@ -3218,6 +2889,7 @@ def filter_data_plasma_presput(data, source_list, **kwargs):
 
     deposition = kwargs.get('deposition')
 
+    # Identify presputtering before deposition without reactive gas or sulfur input.
     source_presput = {}
 
     for source_number in source_list:
@@ -3331,45 +3003,7 @@ def filter_data_cracker_pressure(data, **kwargs):
         'Cracker Pressure Meas', category='cracker_base_pressure', source=0
     )
     if 'Sulfur Cracker Zone 1 Current Temperature' in data.columns:
-        cracker_temp_cond = (
-            within_range(
-                data['Sulfur Cracker Zone 1 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 1 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-            & within_range(
-                data['Sulfur Cracker Zone 2 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 2 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-            & within_range(
-                data['Sulfur Cracker Zone 3 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 3 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-        )
-
-        cond_column_feedback = (
-            'Sulfur Cracker Control Setpoint Feedback' in data.columns
-        ) & (
-            'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback' in data.columns
-        )
-
-        if cond_column_feedback:
-            valve_cond = within_range(
-                data['Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'],
-                deposition.data[
-                    'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                ].mean(),
-                WITHIN_RANGE_PARAM,
-            ) & within_range(
-                data['Sulfur Cracker Control Setpoint Feedback'],
-                deposition.data['Sulfur Cracker Control Setpoint Feedback'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-        else:
-            # If the cracker columns are not present, we effectively ignore them
-            valve_cond = pd.Series(True, index=data.index)
+        cracker_temp_cond, valve_cond = _cracker_matches_deposition(data, deposition)
 
         if not cracker_on_open.data.empty:
             cracker_base_pressure_cond = (
@@ -3527,83 +3161,21 @@ def define_xtal2_open_conditions(data, xtal2_open, deprate2_meas):
 
 
 def define_deposition_conditions(data, deposition):
-    pressure_cond = within_range(
-        data['PC Capman Pressure'],
-        deposition.data['PC Capman Pressure'].mean(),
-        WITHIN_RANGE_PARAM,
-    )
+    def like_deposition(column):
+        return within_range(
+            data[column], deposition.data[column].mean(), WITHIN_RANGE_PARAM
+        )
 
-    ph3_dep_cond = within_range(
-        data['PC MFC 4 Setpoint'],
-        deposition.data['PC MFC 4 Setpoint'].mean(),
-        WITHIN_RANGE_PARAM,
+    pressure_cond = like_deposition('PC Capman Pressure')
+    # MFC 4/5/6/2/3 are the PH3/NH3/H2S/N2/O2 lines (see GAS_NUMBER)
+    ph3_dep_cond, nh3_dep_cond, h2s_dep_cond, n2_dep_cond, o2_dep_cond = (
+        like_deposition(f'PC MFC {GAS_NUMBER[gas]} Setpoint')
+        for gas in ('ph3', 'nh3', 'h2s', 'n2', 'o2')
     )
-
-    nh3_dep_cond = within_range(
-        data['PC MFC 5 Setpoint'],
-        deposition.data['PC MFC 5 Setpoint'].mean(),
-        WITHIN_RANGE_PARAM,
-    )
-
-    h2s_dep_cond = within_range(
-        data['PC MFC 6 Setpoint'],
-        deposition.data['PC MFC 6 Setpoint'].mean(),
-        WITHIN_RANGE_PARAM,
-    )
-
-    n2_dep_cond = within_range(
-        data['PC MFC 2 Setpoint'],
-        deposition.data['PC MFC 2 Setpoint'].mean(),
-        WITHIN_RANGE_PARAM,
-    )
-
-    o2_dep_cond = within_range(
-        data['PC MFC 3 Setpoint'],
-        deposition.data['PC MFC 3 Setpoint'].mean(),
-        WITHIN_RANGE_PARAM,
-    )
-
-    cond_column_feedback = (
-        'Sulfur Cracker Control Setpoint Feedback' in data.columns
-    ) & ('Sulfur Cracker Control Valve PulseWidth Setpoint Feedback' in data.columns)
 
     if 'Sulfur Cracker Zone 1 Current Temperature' in data.columns:
-        cracker_dep_cond = (
-            within_range(
-                data['Sulfur Cracker Zone 1 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 1 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-            & within_range(
-                data['Sulfur Cracker Zone 2 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 2 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-            & within_range(
-                data['Sulfur Cracker Zone 3 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 3 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-        )
-        if cond_column_feedback:
-            # If the cracker columns are present, we use them to add
-            # the condition
-            cracker_dep_cond = (
-                cracker_dep_cond
-                & within_range(
-                    data['Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'],
-                    deposition.data[
-                        'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                    ].mean(),
-                    WITHIN_RANGE_PARAM,
-                )
-                & within_range(
-                    data['Sulfur Cracker Control Setpoint Feedback'],
-                    deposition.data['Sulfur Cracker Control Setpoint Feedback'].mean(),
-                    WITHIN_RANGE_PARAM,
-                )
-            )
-
+        temp_cond, valve_cond = _cracker_matches_deposition(data, deposition)
+        cracker_dep_cond = temp_cond & valve_cond
     else:
         cracker_dep_cond = pd.Series(False, index=data.index)
     return (
@@ -3698,44 +3270,7 @@ def define_sulfur_meas_conditions(data, deprate2_meas, deprate2_sulfur_meas, **k
     # We also include the condition of the cracker are
     # within the WITHIN_RANGE_PARAM of the deposition conditions¨
     if 'Sulfur Cracker Zone 1 Current Temperature' in data.columns:
-        cracker_temp_cond = (
-            within_range(
-                data['Sulfur Cracker Zone 1 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 1 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-            & within_range(
-                data['Sulfur Cracker Zone 2 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 2 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-            & within_range(
-                data['Sulfur Cracker Zone 3 Current Temperature'],
-                deposition.data['Sulfur Cracker Zone 3 Current Temperature'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-        )
-        cond_column_feedback = (
-            'Sulfur Cracker Control Setpoint Feedback' in data.columns
-        ) & (
-            'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback' in data.columns
-        )
-
-        if cond_column_feedback:
-            valve_cond = within_range(
-                data['Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'],
-                deposition.data[
-                    'Sulfur Cracker Control Valve PulseWidth Setpoint Feedback'
-                ].mean(),
-                WITHIN_RANGE_PARAM,
-            ) & within_range(
-                data['Sulfur Cracker Control Setpoint Feedback'],
-                deposition.data['Sulfur Cracker Control Setpoint Feedback'].mean(),
-                WITHIN_RANGE_PARAM,
-            )
-        else:
-            # If the cracker columns are not present, we effectively ignore them
-            valve_cond = pd.Series(True, index=data.index)
+        cracker_temp_cond, valve_cond = _cracker_matches_deposition(data, deposition)
 
         pressure_cond = within_range(
             data['PC Capman Pressure'],
@@ -6404,180 +5939,52 @@ def map_gas_flow_params_to_nomad(key, gas_name):
 
 
 def map_platen_bias_params_to_nomad(key, step_params):
-    platen_bias_param_nomad_map = []  # Initialize with default value
+    if 'platen_bias' not in step_params[key]['environment']:
+        return []
+    prefix = [key, 'environment', 'platen_bias']
+    result = [
+        [prefix + ['shutter_open', 'value'], ['source_shutter_open', 'value'], 'V'],
+        [prefix + ['shutter_open', 'time'], ['source_shutter_open', 'time'], 'second'],
+        [
+            prefix + ['shutter_open', 'mode_value'],
+            ['source_shutter_open', 'mode_value'],
+            None,
+        ],
+        [prefix + ['power_supply', 'power_type'], ['vapor_source', 'power_type'], None],
+    ]
+    for name, unit in [
+        ('power_sp', 'W'),
+        ('dc_bias', 'V'),
+        ('fwd_power', 'W'),
+        ('rfl_power', 'W'),
+    ]:
+        result.extend(_map_average_time_series(prefix + ['power_supply'], name, unit))
+    return result
 
-    if 'platen_bias' in step_params[key]['environment']:
-        platen_bias_param_nomad_map = [
-            [
-                [key, 'environment', 'platen_bias', 'shutter_open', 'value'],
-                ['source_shutter_open', 'value'],
-                'V',
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'shutter_open', 'time'],
-                ['source_shutter_open', 'time'],
-                'second',
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'shutter_open', 'mode_value'],
-                ['source_shutter_open', 'mode_value'],
-                None,
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'power_supply', 'power_type'],
-                ['vapor_source', 'power_type'],
-                None,
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'power_supply', 'avg_power_sp'],
-                ['vapor_source', 'avg_power_sp'],
-                'W',
-            ],
-            [
-                [
-                    key,
-                    'environment',
-                    'platen_bias',
-                    'power_supply',
-                    'power_sp',
-                    'value',
-                ],
-                ['vapor_source', 'power_sp', 'value'],
-                'W',
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'power_supply', 'power_sp', 'time'],
-                ['vapor_source', 'power_sp', 'time'],
-                'second',
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'power_supply', 'avg_dc_bias'],
-                ['vapor_source', 'avg_dc_bias'],
-                'V',
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'power_supply', 'dc_bias', 'value'],
-                ['vapor_source', 'dc_bias', 'value'],
-                'V',
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'power_supply', 'dc_bias', 'time'],
-                ['vapor_source', 'dc_bias', 'time'],
-                'second',
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'power_supply', 'avg_fwd_power'],
-                ['vapor_source', 'avg_fwd_power'],
-                'W',
-            ],
-            [
-                [
-                    key,
-                    'environment',
-                    'platen_bias',
-                    'power_supply',
-                    'fwd_power',
-                    'value',
-                ],
-                ['vapor_source', 'fwd_power', 'value'],
-                'W',
-            ],
-            [
-                [
-                    key,
-                    'environment',
-                    'platen_bias',
-                    'power_supply',
-                    'fwd_power',
-                    'time',
-                ],
-                ['vapor_source', 'fwd_power', 'time'],
-                'second',
-            ],
-            [
-                [key, 'environment', 'platen_bias', 'power_supply', 'avg_rfl_power'],
-                ['vapor_source', 'avg_rfl_power'],
-                'W',
-            ],
-            [
-                [
-                    key,
-                    'environment',
-                    'platen_bias',
-                    'power_supply',
-                    'rfl_power',
-                    'value',
-                ],
-                ['vapor_source', 'rfl_power', 'value'],
-                'W',
-            ],
-            [
-                [
-                    key,
-                    'environment',
-                    'platen_bias',
-                    'power_supply',
-                    'rfl_power',
-                    'time',
-                ],
-                ['vapor_source', 'rfl_power', 'time'],
-                'second',
-            ],
-        ]
 
-    return platen_bias_param_nomad_map
+def _map_average_time_series(prefix, name, unit):
+    return [
+        [prefix + [f'avg_{name}'], ['vapor_source', f'avg_{name}'], unit],
+        [prefix + [name, 'value'], ['vapor_source', name, 'value'], unit],
+        [prefix + [name, 'time'], ['vapor_source', name, 'time'], 'second'],
+    ]
 
 
 def map_heater_params_to_nomad(key):
-    heater_param_nomad_map = [
-        [
-            [key, 'environment', 'heater', 'avg_temp_1'],
-            ['avg_temperature_1'],
-            'degC',
-        ],
-        [
-            [key, 'environment', 'heater', 'avg_temp_2'],
-            ['avg_temperature_2'],
-            'degC',
-        ],
-        [
-            [key, 'environment', 'heater', 'avg_temp_sp'],
-            ['avg_temperature_setpoint'],
-            'degC',
-        ],
-        [
-            [key, 'environment', 'heater', 'temp_1', 'value'],
-            ['temperature_1', 'value'],
-            'degC',
-        ],
-        [
-            [key, 'environment', 'heater', 'temp_1', 'time'],
-            ['temperature_1', 'time'],
-            'second',
-        ],
-        [
-            [key, 'environment', 'heater', 'temp_2', 'value'],
-            ['temperature_2', 'value'],
-            'degC',
-        ],
-        [
-            [key, 'environment', 'heater', 'temp_2', 'time'],
-            ['temperature_2', 'time'],
-            'second',
-        ],
-        [
-            [key, 'environment', 'heater', 'temp_sp', 'value'],
-            ['temperature_setpoint', 'value'],
-            'degC',
-        ],
-        [
-            [key, 'environment', 'heater', 'temp_sp', 'time'],
-            ['temperature_setpoint', 'time'],
-            'second',
-        ],
+    prefix = [key, 'environment', 'heater']
+    temperatures = [
+        ('temp_1', 'temperature_1'),
+        ('temp_2', 'temperature_2'),
+        ('temp_sp', 'temperature_setpoint'),
     ]
-
-    return heater_param_nomad_map
+    return [
+        [prefix + [f'avg_{source}'], [f'avg_{target}'], 'degC']
+        for source, target in temperatures
+    ] + [
+        [prefix + [source, field], [target, field], unit]
+        for source, target in temperatures
+        for field, unit in [('value', 'degC'), ('time', 'second')]
+    ]
 
 
 def map_s_cracker_params_to_nomad(key):
@@ -6623,6 +6030,7 @@ def map_s_cracker_params_to_nomad(key):
 
 
 def map_sputter_source_params_to_nomad(key, source_name, power_type):
+    prefix = [key, 'sources', source_name, 'power_supply']
     source_param_nomad_map = [
         [
             [key, 'sources', source_name, 'power_supply', 'power_type'],
@@ -6661,125 +6069,17 @@ def map_sputter_source_params_to_nomad(key, source_name, power_type):
         ],
     ]
     if power_type == 'RF':
-        source_param_nomad_map.extend(
-            [
-                [
-                    [key, 'sources', source_name, 'power_supply', 'avg_dc_bias'],
-                    ['vapor_source', 'avg_dc_bias'],
-                    'V',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'dc_bias', 'value'],
-                    ['vapor_source', 'dc_bias', 'value'],
-                    'V',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'dc_bias', 'time'],
-                    ['vapor_source', 'dc_bias', 'time'],
-                    'second',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'avg_fwd_power'],
-                    ['vapor_source', 'avg_fwd_power'],
-                    'W',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'avg_rfl_power'],
-                    ['vapor_source', 'avg_rfl_power'],
-                    'W',
-                ],
-            ]
-        )
+        source_param_nomad_map.extend(_map_average_time_series(prefix, 'dc_bias', 'V'))
+        for name in ['fwd_power', 'rfl_power']:
+            source_param_nomad_map.append(
+                [prefix + [f'avg_{name}'], ['vapor_source', f'avg_{name}'], 'W']
+            )
     if power_type in ['DC', 'pulsed_DC']:
-        source_param_nomad_map.extend(
-            [
-                [
-                    [key, 'sources', source_name, 'power_supply', 'avg_voltage'],
-                    ['vapor_source', 'avg_voltage'],
-                    'V',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'voltage', 'value'],
-                    ['vapor_source', 'voltage', 'value'],
-                    'V',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'voltage', 'time'],
-                    ['vapor_source', 'voltage', 'time'],
-                    'second',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'avg_current'],
-                    ['vapor_source', 'avg_current'],
-                    'A',  # Check if this is correct
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'current', 'value'],
-                    ['vapor_source', 'current', 'value'],
-                    'A',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'current', 'time'],
-                    ['vapor_source', 'current', 'time'],
-                    'second',
-                ],
-            ]
-        )
+        for name, unit in [('voltage', 'V'), ('current', 'A')]:
+            source_param_nomad_map.extend(_map_average_time_series(prefix, name, unit))
     if power_type == 'pulsed_DC':
-        source_param_nomad_map.extend(
-            [
-                [
-                    [
-                        key,
-                        'sources',
-                        source_name,
-                        'power_supply',
-                        'avg_pulse_frequency',
-                    ],
-                    ['vapor_source', 'avg_pulse_frequency'],
-                    'kHz',
-                ],
-                [
-                    [
-                        key,
-                        'sources',
-                        source_name,
-                        'power_supply',
-                        'pulse_frequency',
-                        'value',
-                    ],
-                    ['vapor_source', 'pulse_frequency', 'value'],
-                    'kHz',
-                ],
-                [
-                    [
-                        key,
-                        'sources',
-                        source_name,
-                        'power_supply',
-                        'pulse_frequency',
-                        'time',
-                    ],
-                    ['vapor_source', 'pulse_frequency', 'time'],
-                    'second',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'avg_dead_time'],
-                    ['vapor_source', 'avg_dead_time'],
-                    'microsecond',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'dead_time', 'value'],
-                    ['vapor_source', 'dead_time', 'value'],
-                    'microsecond',
-                ],
-                [
-                    [key, 'sources', source_name, 'power_supply', 'dead_time', 'time'],
-                    ['vapor_source', 'dead_time', 'time'],
-                    'second',
-                ],
-            ]
-        )
+        for name, unit in [('pulse_frequency', 'kHz'), ('dead_time', 'microsecond')]:
+            source_param_nomad_map.extend(_map_average_time_series(prefix, name, unit))
 
     return source_param_nomad_map
 
