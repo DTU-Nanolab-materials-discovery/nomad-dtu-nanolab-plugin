@@ -30,6 +30,7 @@ License: See LICENSE file
 """
 
 import os
+import struct
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -59,40 +60,26 @@ if TYPE_CHECKING:
     from structlog.stdlib import BoundLogger
 
 m_package = Package(name='DTU Raman measurement schema')
-MIN_ORIGIN_FIELDS = 5
-MIN_VALID_FILETIME = 1e14
 
 
-def _extract_raman_datetime(
-    file_path: str, mapping: MappingRamanMeas | None = None
-) -> datetime | None:
-    if mapping is not None and getattr(mapping, 'wdf_reader', None) is not None:
-        reader = mapping.wdf_reader
-        origin_list_header = getattr(reader, 'origin_list_header', None)
-        if origin_list_header:
-            for origin in origin_list_header:
-                if len(origin) < MIN_ORIGIN_FIELDS:
-                    continue
-                label = str(origin[3]).lower()
-                unit = str(origin[2]).lower()
-                values = origin[4]
-                if label == 'time' and 'filetime' in unit and len(values) > 0:
-                    try:
-                        filetime = float(values[0])
-                    except (TypeError, ValueError):
-                        continue
-                    # Only trust clearly valid absolute Windows FILETIME values.
-                    # Relative/zero-based sequences are ignored so the default
-                    # behavior remains the uploaded file timestamp.
-                    if filetime >= MIN_VALID_FILETIME:
-                        windows_epoch = datetime(1601, 1, 1, tzinfo=UTC)
-                        return windows_epoch + timedelta(microseconds=filetime / 10)
-
-    try:
-        stat = os.stat(file_path)
-    except OSError:
-        return None
-    return datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+def _extract_raman_datetime(file_path: str, logger: 'BoundLogger') -> datetime | None:
+    header_size = 0x90
+    with open(file_path, 'rb') as file:
+        header = file.read(header_size)
+    if header[:4] == b'WDF1' and len(header) == header_size:
+        ticks = struct.unpack_from('<Q', header, 0x88)[0]
+        try:
+            start = datetime(1601, 1, 1, tzinfo=UTC) + timedelta(
+                microseconds=ticks // 10
+            )
+            if start >= datetime(1970, 1, 1, tzinfo=UTC):
+                return start
+        except OverflowError:
+            pass
+    logger.warning(
+        'WDF acquisition start time unavailable; preserving the existing datetime.'
+    )
+    return None
 
 
 class RamanResult(MappingResult):
@@ -299,10 +286,9 @@ class RamanMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
 
             mapping.read_wdf_mapping(folder, [filename])
 
-            if self.datetime is None:
-                measurement_datetime = _extract_raman_datetime(file_path, mapping)
-                if measurement_datetime is not None:
-                    self.datetime = measurement_datetime
+            measurement_datetime = _extract_raman_datetime(file_path, logger)
+            if measurement_datetime is not None:
+                self.datetime = measurement_datetime
 
             # Extract measurement-level metadata from the WDF file
             # These are common to all measurement points

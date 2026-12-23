@@ -1350,6 +1350,11 @@ class DTUEllipsometryMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
                 'ellipsometry normalization.'
             )
 
+        logger.warning(
+            'Ellipsometry acquisition time cannot be read from the supplied files; '
+            'enter the measurement datetime manually.'
+        )
+
         # Import and process data files if they haven't been processed yet
         if self.n_and_k_file or self.thickness_file or self.tabulated_data_file:
             # For initial normalization, we require both n/k and thickness files

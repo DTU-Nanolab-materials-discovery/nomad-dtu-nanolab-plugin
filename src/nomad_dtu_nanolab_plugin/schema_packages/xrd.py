@@ -16,8 +16,10 @@
 # limitations under the License.
 #
 
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from zipfile import BadZipFile, ZipFile
 
 import numpy as np
 import plotly.graph_objects as go
@@ -52,18 +54,32 @@ if TYPE_CHECKING:
 m_package = Package(name='DTU XRD measurement schema')
 
 
-def _extract_xrd_datetime(metadata_dict: dict[str, Any]) -> datetime | None:
-    for key in ('start_time', 'StartTime', 'startTime'):
-        value = metadata_dict.get(key)
-        if value:
-            if isinstance(value, datetime):
-                return value
-            if isinstance(value, str):
-                normalized = value.replace('Z', '+00:00')
-                try:
-                    return datetime.fromisoformat(normalized)
-                except ValueError:
-                    continue
+def _extract_xrd_datetime(file_path: str, logger: 'BoundLogger') -> datetime | None:
+    try:
+        with ZipFile(file_path) as rasx:
+            names = [
+                name
+                for name in rasx.namelist()
+                if name.rsplit('/', 1)[-1].startswith('MesurementConditions')
+                and name.endswith('.xml')
+            ]
+            times = []
+            for name in names:
+                root = ET.fromstring(rasx.read(name))
+                value = root.findtext('.//ScanInformation/StartTime')
+                if value:
+                    time = datetime.fromisoformat(value.replace('Z', '+00:00'))
+                    if time.tzinfo is None:
+                        logger.warning(f'XRD scan start time has no timezone: {value}')
+                        continue
+                    if time.year > 1:
+                        times.append(time)
+            if times:
+                return min(times)
+    except (BadZipFile, ET.ParseError, OSError, ValueError) as exc:
+        logger.warning(f'Could not read XRD scan start time from {file_path}: {exc}')
+        return None
+    logger.warning(f'No XRD scan start time found in {file_path}')
     return None
 
 
@@ -306,10 +322,6 @@ class DTUXRDMeasurement(XRayDiffraction, DtuNanolabMeasurement, PlotSection, Sch
             result.normalize(archive, logger)
             results.append(result)
 
-            measurement_datetime = _extract_xrd_datetime(metadata_dict)
-            if measurement_datetime is not None:
-                self.datetime = measurement_datetime
-
         source = XRayTubeSource(
             xray_tube_material=source_dict.get('anode_material', None),
             kalpha_one=source_dict.get('kAlpha1', None),
@@ -349,10 +361,16 @@ class DTUXRDMeasurement(XRayDiffraction, DtuNanolabMeasurement, PlotSection, Sch
         if self.data_files:
             self.add_sample_reference(self.data_files[0], 'XRD', archive, logger)
             file_data = []
+            start_times = []
             for file_path in self.data_files:
                 with archive.m_context.raw_file(file_path) as file:
                     file_data.append(read_rigaku_rasx(file.name, logger))
+                    start_time = _extract_xrd_datetime(file.name, logger)
+                    if start_time is not None:
+                        start_times.append(start_time)
             self.write_xrd_data(file_data, archive, logger)
+            if start_times:
+                self.datetime = min(start_times)
 
         super().normalize(archive, logger)
 
