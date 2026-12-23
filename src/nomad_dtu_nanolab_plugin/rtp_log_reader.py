@@ -2020,8 +2020,8 @@ def _derive_general_values(process_df, key_values: dict[str, float], logger=None
                 run_edges = np.where(np.diff(static_idx) > 1)[0]
                 run_starts = np.concatenate(([0], run_edges + 1))
                 run_ends = np.concatenate((run_edges, [len(static_idx) - 1]))
-                for rs, re in zip(run_starts, run_ends):
-                    run = static_idx[int(rs) : int(re) + 1]
+                for run_start, run_end in zip(run_starts, run_ends):
+                    run = static_idx[int(run_start) : int(run_end) + 1]
                     if len(run) >= RATE_OF_RISE_MIN_STATIC_SAMPLES:
                         valid_runs.append(run)
 
