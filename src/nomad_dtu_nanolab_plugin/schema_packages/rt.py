@@ -1,4 +1,5 @@
 import os
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -44,18 +45,154 @@ def _coerce_datetime(value):
     return value
 
 
+def _resolve_library_target(
+    archive: 'EntryArchive', logger: 'BoundLogger', library_lab_id: str
+) -> tuple[str | None, str, str]:
+    """Resolve upload and writable raw folder for the library lab_id.
+
+    Returns a tuple of:
+    1) target upload id (or None if unresolved),
+    2) writable raw folder path relative to the target upload,
+    3) archive-style folder reference for logging/debugging.
+    """
+    default_folder = str(PurePosixPath(archive.metadata.mainfile).parent)
+    current_upload_id = getattr(archive.metadata, 'upload_id', None)
+
+    try:
+        from nomad.search import MetadataPagination, search
+
+        user_id = None
+        main_author = getattr(archive.metadata, 'main_author', None)
+        if main_author is not None:
+            user_id = getattr(main_author, 'user_id', None)
+
+        search_result = search(
+            owner='all',
+            query={'results.eln.lab_ids': library_lab_id},
+            pagination=MetadataPagination(page_size=1),
+            user_id=user_id,
+        )
+        if search_result.pagination.total <= 0:
+            logger.warning(
+                'Could not resolve library reference for %s via direct lab_id search; '
+                'writing RTMeasurement in current entry folder.',
+                library_lab_id,
+            )
+            return None, default_folder, default_folder
+
+        entry = search_result.data[0]
+        upload_id = entry.get('upload_id')
+        entry_id = entry.get('entry_id')
+        if not upload_id or not entry_id:
+            logger.warning(
+                'Library %s matched search result but missing upload_id or entry_id; '
+                'writing RTMeasurement in the current entry folder.',
+                library_lab_id,
+            )
+            return None, default_folder, default_folder
+
+        # Try to locate the folder where the referenced library archive mainfile lives.
+        # This folder is writable within the *target* upload context.
+        target_folder = ''
+        library_mainfile = entry.get('mainfile')
+        if library_mainfile:
+            target_folder = str(PurePosixPath(library_mainfile).parent)
+        else:
+            try:
+                installation_url = getattr(archive.m_context, 'installation_url', None)
+                target_archive = archive.m_context.load_archive(
+                    entry_id, upload_id, installation_url
+                )
+                target_mainfile = getattr(target_archive.metadata, 'mainfile', None)
+                if target_mainfile:
+                    target_folder = str(PurePosixPath(target_mainfile).parent)
+            except Exception:
+                # Fall back to root-level write in
+                # target upload if mainfile lookup fails.
+                target_folder = ''
+
+        archive_reference_folder = str(
+            PurePosixPath('..') / 'uploads' / upload_id / 'archive'
+        )
+        if current_upload_id and upload_id != current_upload_id:
+            logger.info(
+                'Library %s resolved in another upload. Writing RTMeasurement using '
+                'ServerContext(upload=%s) into folder=%s.',
+                library_lab_id,
+                upload_id,
+                target_folder or '.',
+            )
+        return upload_id, target_folder, archive_reference_folder
+    except Exception as exc:  # pragma: no cover - defensive logging only
+        logger.warning(
+            'Failed to resolve library %s via explicit lab_id search; writing '
+            'RTMeasurement in current entry folder. Details: %s',
+            library_lab_id,
+            exc,
+            exc_info=True,
+        )
+        return None, default_folder, default_folder
+
+
+def resolve_library_folder(
+    archive: 'EntryArchive', logger: 'BoundLogger', library_lab_id: str
+) -> str:
+    """Resolve the folder for a library using the same explicit lab-id query as the
+    notebook analysis.
+
+    This avoids relying on a lazily populated ``CompositeSystemReference.reference``
+    that may not yet be normalized in the active processing context.
+    """
+    _, _, archive_reference_folder = _resolve_library_target(
+        archive, logger, library_lab_id
+    )
+    return archive_reference_folder
+
+
+def _create_archive_in_upload(
+    measurement: 'RTMeasurement',
+    archive: 'EntryArchive',
+    measurement_mainfile: str,
+    target_upload_id: str,
+) -> str:
+    """Create an archive file in the given upload context."""
+    current_upload_id = getattr(archive.metadata, 'upload_id', None)
+    if target_upload_id == current_upload_id:
+        return create_archive(measurement, archive, measurement_mainfile)
+
+    from nomad.datamodel.context import ServerContext
+    from nomad.processing import Upload
+    from nomad.utils import hash
+
+    target_upload = Upload.get(target_upload_id)
+    if target_upload is None:
+        raise ValueError(f'Could not get target upload: {target_upload_id}')
+
+    target_context = ServerContext(upload=target_upload)
+    with target_context.update_entry(
+        measurement_mainfile, write=True, process=True
+    ) as entry:
+        entry['data'] = measurement.m_to_dict(with_root_def=True)
+
+    target_entry_id = hash(target_upload_id, measurement_mainfile)
+    return f'../uploads/{target_upload_id}/archive/{target_entry_id}#data'
+
+
 class RTSpectrum(ArchiveSection):
     """
     A single reflection or transmission spectrum measured at a specific configuration.
     """
 
     m_def = Section(
-        description='Single R or T spectrum with measurement geometry information.',
+        description=(
+            'Single Reflection or Transmission spectrum with measurement '
+            'geometry information.'
+        ),
     )
 
     spectrum_type = Quantity(
         type=MEnum('Reflection', 'Transmission'),
-        description='Type of spectrum: Reflection (R) or Transmission (T).',
+        description='Type of spectrum: Reflection or Transmission.',
         a_eln=ELNAnnotation(
             component=ELNComponentEnum.EnumEditQuantity,
         ),
@@ -71,7 +208,7 @@ class RTSpectrum(ArchiveSection):
     intensity = Quantity(
         type=np.dtype(np.float64),
         shape=['*'],
-        description='Intensity values (R or T as fraction 0-1).',
+        description='Intensity values for Reflection or Transmission (fraction 0-1).',
     )
 
     detector_angle = Quantity(
@@ -132,7 +269,8 @@ class RTSpectrum(ArchiveSection):
 
 class RTResult(MappingResult):
     """
-    Results from a single spatial position containing multiple R/T spectra.
+    Results from a single spatial position containing
+    Reflection/Transmission spectra.
     """
 
     # repeating subsection for multiple
@@ -149,7 +287,8 @@ class RTResult(MappingResult):
 
     def normalize(self, archive: 'EntryArchive', logger: 'BoundLogger') -> None:
         """
-        Normalizes the results data for the RT measurement.
+        Normalizes the results data for the
+        Reflection/Transmission measurement.
         """
         super().normalize(archive, logger)
 
@@ -166,7 +305,9 @@ class DtuAutosamplerMeasurement(Experiment, PlotSection, Schema):
     m_def = Section(
         categories=[DTUNanolabCategory],
         label='Autosampler Measurement',
-        description='Experiment container for autosampler R/T measurements',
+        description=(
+            'Experiment container for autosampler Reflection/Transmission measurements.'
+        ),
     )
 
     # .csv file exported from the Agilent Cary .bsw or .dsw file
@@ -175,14 +316,15 @@ class DtuAutosamplerMeasurement(Experiment, PlotSection, Schema):
         a_browser=BrowserAnnotation(adaptor='RawFileAdaptor'),
         a_eln={
             'component': 'FileEditQuantity',
-            'label': 'Data file (CSV with R/T spectra)',
+            'label': 'Data file (CSV with Reflection/Transmission spectra)',
         },
         description=(
-            'CSV file containing all R and T spectra recorded by the Agilent '
-            'Cary 7000 UMS autosampler. This file contains the raw spectral '
-            'data along with metadata and needs to be parsed together with '
-            'the config file to extract individual spectra and associate them '
-            'with the correct sample/library and position.'
+            'CSV file containing all Reflection and Transmission spectra '
+            'recorded by the Agilent Cary 7000 UMS autosampler. This file '
+            'contains the raw spectral data along with metadata and needs to '
+            'be parsed together with the config file to extract individual '
+            'spectra and associate them with the correct sample/library and '
+            'position.'
         ),
     )
 
@@ -260,6 +402,19 @@ class DtuAutosamplerMeasurement(Experiment, PlotSection, Schema):
             component=ELNComponentEnum.NumberEditQuantity,
             defaultDisplayUnit='deg',
             label='Horizontal slit',
+        ),
+    )
+
+    detector_slit = Quantity(
+        type=MEnum('None', '1°', '2°'),
+        default='None',
+        description=(
+            'Detector slit used during the measurement. None means the '
+            'detector slit is open.'
+        ),
+        a_eln=ELNAnnotation(
+            component=ELNComponentEnum.EnumEditQuantity,
+            label='Detector slit',
         ),
     )
 
@@ -468,6 +623,11 @@ class DtuAutosamplerMeasurement(Experiment, PlotSection, Schema):
 
             measurements: list[ExperimentStep] = []
 
+            def _resolve_library_target_for_measurement(
+                library_lab_id: str,
+            ) -> tuple[str | None, str, str]:
+                return _resolve_library_target(archive, logger, library_lab_id)
+
             # Create a measurement archive for each library
             for library_id, position_data in library_data.items():
                 # Skip baseline samples (we might not to skip it in the future)
@@ -494,10 +654,12 @@ class DtuAutosamplerMeasurement(Experiment, PlotSection, Schema):
 
                 measurement = RTMeasurement(
                     name=f'{library_id}_RT_{datetime_label}',
+                    lab_id=f'{library_id}_RT_{datetime_label}',
                     vertical_back_slit=self.vertical_back_slit,
                     vertical_front_slit=self.vertical_front_slit,
                     horizontal_slit=self.horizontal_slit,
                     datetime=_coerce_datetime(collection_time),
+                    detector_slit=self.detector_slit,
                 )
 
                 # Create results for each position
@@ -568,12 +730,34 @@ class DtuAutosamplerMeasurement(Experiment, PlotSection, Schema):
                 # Link to sample using lab_id (optional - can be set manually later)
                 measurement.samples = [CompositeSystemReference(lab_id=library_id)]
 
-                # Create archive file for this measurement with datetime identifier
-                measurement_ref = create_archive(
-                    measurement,
-                    archive,
-                    f'{library_id}_rt_measurement_{datetime_label}.archive.json',
+                (
+                    target_upload_id,
+                    target_folder,
+                    archive_folder,
+                ) = _resolve_library_target_for_measurement(library_id)
+                measurement_filename = (
+                    f'{library_id}_rt_measurement_{datetime_label}.archive.json'
                 )
+                measurement_mainfile = (
+                    str(PurePosixPath(target_folder) / measurement_filename)
+                    if target_folder
+                    else measurement_filename
+                )
+
+                # Create archive file for this measurement with datetime identifier
+                if target_upload_id is None:
+                    measurement_ref = create_archive(
+                        measurement,
+                        archive,
+                        measurement_mainfile,
+                    )
+                else:
+                    measurement_ref = _create_archive_in_upload(
+                        measurement,
+                        archive,
+                        measurement_mainfile,
+                        target_upload_id,
+                    )
 
                 measurements.append(
                     ExperimentStep(
@@ -589,8 +773,8 @@ class DtuAutosamplerMeasurement(Experiment, PlotSection, Schema):
             self.plot_grid(archive, logger)
 
             logger.info(
-                f'Created {len(measurements)} RT measurement archives '
-                f'from autosampler data.'
+                f'Created {len(measurements)} Reflection/Transmission '
+                'measurement archives from autosampler data.'
             )
 
         except Exception as e:
@@ -604,7 +788,7 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
             'http://purl.obolibrary.org/obo/CHMO_0002622',
             'http://purl.obolibrary.org/obo/CHMO_0000939',
         ],
-        label='RT Measurement',
+        label='Reflection/Transmission Measurement',
     )
 
     # Wavelength bounds for averaging (in nm). We choose the visible range.
@@ -669,17 +853,34 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
         ),
     )
 
-    # one csv (for example an UMA sequence with R, T, and R at different angles)
+    detector_slit = Quantity(
+        type=MEnum('None', '1°', '2°'),
+        default='None',
+        description=(
+            'Detector slit used during the measurement. None means the '
+            'detector slit is open.'
+        ),
+        a_eln=ELNAnnotation(
+            component=ELNComponentEnum.EnumEditQuantity,
+            label='Detector slit',
+        ),
+    )
+
+    # one csv (for example an UMA sequence with Reflection, Transmission, and
+    # Reflection at different angles)
     # or several csv files measured at the name single point (for example two
-    # csv files obtained with the DRA integratingsphere, one with R, one with T)
+    # csv files obtained with the DRA integrating sphere, one with Reflection
+    # and one with Transmission)
     data_file = Quantity(
         type=str,
         shape=['*'],
         a_browser=BrowserAnnotation(adaptor='RawFileAdaptor'),
         a_eln={'component': 'FileEditQuantity', 'label': 'Data file (.csv)'},
         description=(
-            'CSV file(s) for single-point R/T measurement. '
-            'Can include R, T, or both spectra in one or multiple files. '
+            'CSV file(s) for single-point '
+            'Reflection/Transmission measurement. '
+            'Can include Reflection, Transmission, or both spectra in one or '
+            'multiple files. '
             'Only used when uploading single-point measurements directly; '
             'NOT used for autosampler batch experiments.'
         ),
@@ -702,10 +903,11 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
 
     def plot(self) -> None:
         """
-        Create interactive Plotly visualizations of RT measurement data.
+        Create interactive Plotly visualizations of Reflection/Transmission
+        measurement data.
 
         Creates two types of plots:
-        1. "R and T Spectra": All spectra overlaid
+        1. "Reflection and Transmission Spectra": All spectra overlaid
         2. "Individual Configuration Heatmaps": One spatial heatmap per
            unique measurement configuration (spectrum type, detector angle,
            sample angle, polarization) showing average intensity over the
@@ -722,7 +924,7 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
         if not self.results:
             return
 
-        # ===== Plot 1: All R and T Spectra =====
+        # ===== Plot 1: Reflection and Transmission Spectra =====
         fig_spectra = go.Figure()
 
         MAX_TRACES = 25  # Limit traces for performance
@@ -770,7 +972,7 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
                     f'({detector_label}, {sample_label}, {polarization_label})'
                 )
 
-                # Use different colors/styles for R vs T
+                # Use different styles for Reflection vs Transmission
                 line_style = dict()
                 if spectrum_type == 'Reflection':
                     line_style['dash'] = 'solid'
@@ -797,7 +999,7 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
         fig_spectra.update_layout(
             title=title,
             xaxis_title='Wavelength (nm)',
-            yaxis_title='R, T (fraction)',
+            yaxis_title='Reflection, Transmission (fraction)',
             template='plotly_white',
             hovermode='closest',
             dragmode='zoom',
@@ -809,7 +1011,7 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
         plot_json_spectra['config'] = dict(scrollZoom=False)
         self.figures.append(
             PlotlyFigure(
-                label='R and T Spectra',
+                label='Reflection and Transmission Spectra',
                 figure=plot_json_spectra,
             )
         )
@@ -1187,7 +1389,7 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
                 )
 
         if self.location is None:
-            self.location = 'DTU Nanolab RT Measurement'
+            self.location = 'DTU Nanolab Reflection/Transmission Measurement'
 
         if self.data_file:
             first_file = (
