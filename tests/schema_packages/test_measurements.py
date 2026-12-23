@@ -1,4 +1,5 @@
 import os.path
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -104,9 +105,22 @@ Names can be generated from the test file by running the following command:
 def test_mapping_schema(test_file, expected_result_count, expected_names):
     test_file_path = os.path.join('tests', 'data', test_file)
     entry_archive = parse(test_file_path)[0]
+    if test_file in ('test_xrd.archive.yaml', 'test_raman.archive.yaml'):
+        entry_archive.data.datetime = datetime(2026, 1, 1, tzinfo=UTC)
+    if test_file == 'test_xrd.archive.yaml':
+        entry_archive.data.data_files = list(reversed(entry_archive.data.data_files))
     normalize_all(entry_archive)
 
     assert len(entry_archive.data.results) == expected_result_count
+
+    if test_file == 'test_xrd.archive.yaml':
+        assert entry_archive.data.datetime == datetime(
+            2024, 2, 19, 9, 5, 47, tzinfo=UTC
+        )
+    if test_file == 'test_raman.archive.yaml':
+        assert entry_archive.data.datetime == datetime(
+            2025, 12, 18, 13, 42, 46, 755739, tzinfo=UTC
+        )
 
     for result in entry_archive.data.results:
         assert result.name in expected_names

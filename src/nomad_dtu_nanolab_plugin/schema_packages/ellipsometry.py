@@ -569,7 +569,7 @@ class DTUEllipsometryMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
             return None
 
         if (
-            not isinstance(parsed, (tuple, list))
+            not isinstance(parsed, tuple | list)
             or len(parsed) < MIN_POSITION_TUPLE_LENGTH
         ):
             logger.warning(f'Invalid position format: {pos_str}')
@@ -1349,6 +1349,11 @@ class DTUEllipsometryMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
                 'Both native_file and native_data_file must be provided for '
                 'ellipsometry normalization.'
             )
+
+        logger.warning(
+            'Ellipsometry acquisition time cannot be read from the supplied files; '
+            'enter the measurement datetime manually.'
+        )
 
         # Import and process data files if they haven't been processed yet
         if self.n_and_k_file or self.thickness_file or self.tabulated_data_file:

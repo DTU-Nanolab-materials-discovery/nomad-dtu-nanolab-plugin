@@ -3,6 +3,7 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pandas as pd
 from nomad.datamodel.data import ArchiveSection, Schema
 from nomad.datamodel.metainfo.annotations import (
     BrowserAnnotation,
@@ -34,6 +35,14 @@ if TYPE_CHECKING:
     from structlog.stdlib import BoundLogger
 
 m_package = Package(name='DTU RT measurement schema')
+
+
+def _coerce_datetime(value):
+    if value is None:
+        return None
+    if isinstance(value, pd.Timestamp):
+        return value.to_pydatetime()
+    return value
 
 
 def _resolve_library_target(
@@ -649,6 +658,7 @@ class DtuAutosamplerMeasurement(Experiment, PlotSection, Schema):
                     vertical_back_slit=self.vertical_back_slit,
                     vertical_front_slit=self.vertical_front_slit,
                     horizontal_slit=self.horizontal_slit,
+                    datetime=_coerce_datetime(collection_time),
                     detector_slit=self.detector_slit,
                 )
 
@@ -1279,6 +1289,7 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
 
                 spectra_all = []
                 any_angle_meta = False
+                collection_time = None
 
                 for f in files:
                     with archive.m_context.raw_file(f) as rf:
@@ -1290,6 +1301,10 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
                         )
 
                     for single_meas in collects:
+                        if collection_time is None:
+                            collection_time = single_meas.metadata.get(
+                                'Collection Time'
+                            )
                         meas_type = single_meas.metadata.get(
                             'MeasurementType', 'Unknown'
                         )
@@ -1361,6 +1376,8 @@ class RTMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
                     result.y_absolute = 0 * ureg('mm')
 
                     self.results = [result]
+                    if collection_time is not None:
+                        self.datetime = _coerce_datetime(collection_time)
 
                     # If accessory not set, infer from presence of angles
                     if getattr(self, 'accessory', None) in (None, 'None'):

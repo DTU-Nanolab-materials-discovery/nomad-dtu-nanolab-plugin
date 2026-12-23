@@ -30,6 +30,8 @@ License: See LICENSE file
 """
 
 import os
+import struct
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -58,6 +60,26 @@ if TYPE_CHECKING:
     from structlog.stdlib import BoundLogger
 
 m_package = Package(name='DTU Raman measurement schema')
+
+
+def _extract_raman_datetime(file_path: str, logger: 'BoundLogger') -> datetime | None:
+    header_size = 0x90
+    with open(file_path, 'rb') as file:
+        header = file.read(header_size)
+    if header[:4] == b'WDF1' and len(header) == header_size:
+        ticks = struct.unpack_from('<Q', header, 0x88)[0]
+        try:
+            start = datetime(1601, 1, 1, tzinfo=UTC) + timedelta(
+                microseconds=ticks // 10
+            )
+            if start >= datetime(1970, 1, 1, tzinfo=UTC):
+                return start
+        except OverflowError:
+            pass
+    logger.warning(
+        'WDF acquisition start time unavailable; preserving the existing datetime.'
+    )
+    return None
 
 
 class RamanResult(MappingResult):
@@ -263,6 +285,10 @@ class RamanMeasurement(DtuNanolabMeasurement, PlotSection, Schema):
                 folder = '.'
 
             mapping.read_wdf_mapping(folder, [filename])
+
+            measurement_datetime = _extract_raman_datetime(file_path, logger)
+            if measurement_datetime is not None:
+                self.datetime = measurement_datetime
 
             # Extract measurement-level metadata from the WDF file
             # These are common to all measurement points
